@@ -1,77 +1,67 @@
 from __future__ import annotations
 
+import inspect
+
+import arviz as az
 import numpy as np
 import pandas as pd
 
 
+_RHAT_THRESHOLD = 1.01
+_ESS_THRESHOLD = 100
+
+
 def convergence_diagnostics(traces: pd.DataFrame) -> pd.DataFrame:
-    if traces.empty or "chain" not in traces:
-        raise ValueError("MCMC traces are empty or do not contain chain identifiers.")
+    if traces.empty or "chain" not in traces or "iteration" not in traces:
+        raise ValueError("MCMC traces must contain chain and iteration columns.")
     parameter_columns = [
         column for column in traces.columns if column not in {"chain", "iteration"}
     ]
-    chain_ids = sorted(traces["chain"].unique())
-    arrays = []
-    for chain_id in chain_ids:
-        chain = traces.loc[traces["chain"] == chain_id].sort_values("iteration")
-        arrays.append(chain[parameter_columns].to_numpy(dtype=float))
-    draws = min(array.shape[0] for array in arrays)
-    if len(arrays) < 2 or draws < 2:
-        raise ValueError("At least two chains with two retained draws are required.")
-    half_draws = draws // 2
-    if half_draws < 2:
-        raise ValueError("At least four retained draws per chain are required.")
-    split_samples = np.stack(
-        [
-            half
-            for array in arrays
-            for half in (array[:half_draws], array[-half_draws:])
-        ],
-        axis=0,
-    )
-    m, n, parameters = split_samples.shape
+    if not parameter_columns:
+        raise ValueError("MCMC traces do not contain sampled parameters.")
+
+    chain_groups = [
+        group.sort_values("iteration")
+        for _, group in traces.groupby("chain", sort=True)
+    ]
+    draws = min(len(group) for group in chain_groups)
+    if len(chain_groups) < 2 or draws < 4:
+        raise ValueError("At least two chains with four retained draws are required.")
+    if any(group[parameter_columns].isna().any().any() for group in chain_groups):
+        raise ValueError("MCMC parameter traces must not contain missing values.")
+    samples = {
+        parameter: np.stack(
+            [group[parameter].to_numpy(dtype=float)[:draws] for group in chain_groups]
+        )
+        for parameter in parameter_columns
+    }
+
+    if "posterior" in inspect.signature(az.from_dict).parameters:
+        diagnostic_input = az.from_dict(posterior=samples)
+    else:
+        diagnostic_input = samples
+    r_hat = az.rhat(diagnostic_input, method="rank")
+    bulk_ess = az.ess(diagnostic_input, method="bulk")
+    tail_ess = az.ess(diagnostic_input, method="tail")
+
     rows = []
-    for parameter_index, name in enumerate(parameter_columns):
-        values = split_samples[:, :, parameter_index]
-        chain_means = values.mean(axis=1)
-        within = float(values.var(axis=1, ddof=1).mean())
-        between = float(n * chain_means.var(ddof=1))
-        variance_hat = ((n - 1) / n) * within + between / n
-        r_hat = float(np.sqrt(variance_hat / within)) if within > 0 else float("inf")
-        ess = _effective_sample_size(values, within, variance_hat)
+    for parameter in parameter_columns:
+        parameter_rhat = float(r_hat[parameter].item())
+        parameter_bulk_ess = float(bulk_ess[parameter].item())
+        parameter_tail_ess = float(tail_ess[parameter].item())
         rows.append(
             {
-                "parameter": name,
-                "r_hat": r_hat,
-                "effective_sample_size": ess,
-                "chains": m,
-                "draws_per_chain": n,
-                "converged": bool(r_hat <= 1.1 and ess >= 100),
+                "parameter": parameter,
+                "r_hat_rank": parameter_rhat,
+                "ess_bulk": parameter_bulk_ess,
+                "ess_tail": parameter_tail_ess,
+                "chains": len(chain_groups),
+                "draws_per_chain": draws,
+                "converged": bool(
+                    parameter_rhat <= _RHAT_THRESHOLD
+                    and parameter_bulk_ess >= _ESS_THRESHOLD
+                    and parameter_tail_ess >= _ESS_THRESHOLD
+                ),
             }
         )
     return pd.DataFrame(rows)
-
-
-def _effective_sample_size(
-    samples: np.ndarray, within: float, variance_hat: float
-) -> float:
-    chains, draws = samples.shape
-    if within <= 0 or variance_hat <= 0:
-        return float(chains * draws)
-    centered = samples - samples.mean(axis=1, keepdims=True)
-    paired_autocorrelation_sum = 0.0
-    for lag in range(1, draws):
-        autocovariance = np.mean(
-            np.sum(centered[:, : draws - lag] * centered[:, lag:], axis=1)
-            / (draws - lag)
-        )
-        rho = 1.0 - (within - autocovariance) / variance_hat
-        if lag % 2 == 0:
-            previous_lag_rho = previous_rho
-            pair_sum = previous_lag_rho + rho
-            if pair_sum <= 0:
-                break
-            paired_autocorrelation_sum += pair_sum
-        else:
-            previous_rho = rho
-    return float(min(chains * draws, chains * draws / (1.0 + 2.0 * paired_autocorrelation_sum)))

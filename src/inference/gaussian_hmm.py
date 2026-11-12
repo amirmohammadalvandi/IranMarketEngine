@@ -19,6 +19,10 @@ def _logsumexp(values: np.ndarray, axis: int | None = None) -> np.ndarray:
     return np.squeeze(result, axis=axis)
 
 
+def _logmeanexp(values: np.ndarray, axis: int) -> np.ndarray:
+    return _logsumexp(values, axis=axis) - np.log(values.shape[axis])
+
+
 @dataclass
 class PosteriorDraw:
     means: np.ndarray
@@ -29,16 +33,19 @@ class PosteriorDraw:
 
 
 @dataclass
-class MAHMMResult:
+class GaussianHMMResult:
     transition_matrix: pd.DataFrame
     regime_statistics: pd.DataFrame
     separation_sds: float
     train_probabilities: np.ndarray
     future_probabilities: np.ndarray
+    future_log_predictive_density: np.ndarray
+    future_predictive_mean: np.ndarray
+    future_predictive_variance: np.ndarray
     draws: list[PosteriorDraw]
 
 
-class BayesianMAHMM:
+class BayesianGaussianHMM:
     def __init__(
         self,
         n_states: int = 3,
@@ -67,11 +74,16 @@ class BayesianMAHMM:
         self._state_variances = np.empty(n_states)
         self._transition = np.empty((n_states, n_states))
 
-    def fit(self, observations: np.ndarray) -> "BayesianMAHMM":
+    def fit(self, observations: np.ndarray) -> "BayesianGaussianHMM":
         y = np.asarray(observations, dtype=float)
-        if y.ndim != 1 or len(y) < 30 or not np.isfinite(y).all():
-            raise ValueError("Training observations must be a finite 1-D series of length >= 30.")
-        if np.ptp(y) <= np.finfo(float).eps:
+        if y.ndim != 1 or np.isinf(y).any():
+            raise ValueError("Training observations must be 1-D and contain no infinities.")
+        observed = y[np.isfinite(y)]
+        if len(observed) < 30:
+            raise ValueError(
+                "Training observations must contain at least 30 finite values."
+            )
+        if np.ptp(observed) <= np.finfo(float).eps:
             raise ValueError("Training observations have no variation.")
 
         self._posterior_draws = []
@@ -109,22 +121,31 @@ class BayesianMAHMM:
 
     def predict(
         self, train_observations: np.ndarray, future_observations: np.ndarray
-    ) -> MAHMMResult:
+    ) -> GaussianHMMResult:
         if not self._pooled_draws:
             raise RuntimeError("Call fit before predict.")
         train = np.asarray(train_observations, dtype=float)
         future = np.asarray(future_observations, dtype=float)
         if len(train) != len(self._pooled_draws[0].states):
             raise ValueError("Training observations differ from the fitted training series.")
-        if not np.isfinite(future).all():
-            raise ValueError("Future observations must be finite.")
+        if np.isinf(train).any() or np.isinf(future).any():
+            raise ValueError("Observations may be finite or NaN, but not infinite.")
 
         train_probabilities = np.zeros((len(train), self.n_states), dtype=float)
         future_probabilities = np.zeros((len(future), self.n_states), dtype=float)
-        for draw in self._pooled_draws:
+        future_scores = np.full((len(self._pooled_draws), len(future)), np.nan)
+        future_means = np.zeros_like(future_scores)
+        future_variances = np.zeros_like(future_scores)
+        for draw_index, draw in enumerate(self._pooled_draws):
             train_probabilities[np.arange(len(train)), draw.states] += 1.0
             if len(future):
-                future_probabilities += self._filter_future(future, draw)
+                (
+                    draw_probabilities,
+                    future_scores[draw_index],
+                    future_means[draw_index],
+                    future_variances[draw_index],
+                ) = self._filter_future(future, draw)
+                future_probabilities += draw_probabilities
         train_probabilities /= len(self._pooled_draws)
         if len(future):
             future_probabilities /= len(self._pooled_draws)
@@ -135,12 +156,18 @@ class BayesianMAHMM:
         statistics = self._regime_statistics(
             train, future, train_probabilities, future_probabilities
         )
-        return MAHMMResult(
+        return GaussianHMMResult(
             transition_matrix=transition,
             regime_statistics=statistics,
             separation_sds=self._separation_sds(),
             train_probabilities=train_probabilities,
             future_probabilities=future_probabilities,
+            future_log_predictive_density=_logmeanexp(future_scores, axis=0),
+            future_predictive_mean=future_means.mean(axis=0),
+            future_predictive_variance=(
+                future_variances + future_means**2
+            ).mean(axis=0)
+            - future_means.mean(axis=0) ** 2,
             draws=self._pooled_draws,
         )
 
@@ -149,16 +176,31 @@ class BayesianMAHMM:
     ) -> tuple[list[PosteriorDraw], list[dict[str, float | int]]]:
         rng = np.random.default_rng(np.random.SeedSequence([self.seed, chain_index]))
         k = self.n_states
-        scale = max(float(np.std(y)), 1e-8)
-        quantile_cuts = np.quantile(y, [1.0 / 3.0, 2.0 / 3.0])
-        states = np.digitize(y, quantile_cuts).astype(int)
-        means = np.array([np.mean(y[states == state]) for state in range(k)])
+        observed_mask = np.isfinite(y)
+        observed = y[observed_mask]
+        scale = max(float(np.std(observed)), 1e-8)
+        sorted_indices = np.argsort(observed, kind="stable")
+        observed_states = np.empty(len(observed), dtype=int)
+        observed_states[sorted_indices] = np.minimum(
+            np.arange(len(observed)) * k // len(observed), k - 1
+        )
+        states = np.zeros(len(y), dtype=int)
+        states[observed_mask] = observed_states
+        means = np.array(
+            [np.mean(observed[observed_states == state]) for state in range(k)]
+        )
         variances = np.array(
             [
-                max(float(np.var(y[states == state])), scale**2 * 0.05, 1e-12)
+                max(
+                    float(np.var(observed[observed_states == state])),
+                    scale**2 * 0.05,
+                    1e-12,
+                )
                 for state in range(k)
             ]
         )
+        means += rng.normal(0.0, 0.1 * scale, size=k)
+        states[~observed_mask] = rng.integers(k, size=int((~observed_mask).sum()))
         transition_prior = np.ones((k, k))
         np.fill_diagonal(transition_prior, 10.0)
         transition_counts = np.zeros((k, k), dtype=float)
@@ -170,10 +212,10 @@ class BayesianMAHMM:
             ]
         )
         initial = rng.dirichlet(np.bincount([states[0]], minlength=k) + 1.0)
-        prior_mean = float(np.median(y))
+        prior_mean = float(np.median(observed))
         prior_strength = 0.1
         prior_shape = 2.5
-        prior_scale = max(float(np.var(y)) * (prior_shape - 1.0), 1e-12)
+        prior_scale = max(float(np.var(observed)) * (prior_shape - 1.0), 1e-12)
         draws: list[PosteriorDraw] = []
         traces: list[dict[str, float | int]] = []
 
@@ -191,7 +233,8 @@ class BayesianMAHMM:
             )
 
             for state in range(k):
-                assigned = y[states == state]
+                assigned_mask = observed_mask & (states == state)
+                assigned = y[assigned_mask]
                 count = len(assigned)
                 if count == 0:
                     variance = 1.0 / rng.gamma(prior_shape, 1.0 / prior_scale)
@@ -199,7 +242,9 @@ class BayesianMAHMM:
                     variances[state] = variance
                     continue
                 sample_mean = float(np.mean(assigned))
-                centered_sum = float(np.sum((assigned - sample_mean) ** 2))
+                centered_sum = float(
+                    np.sum((assigned - sample_mean) ** 2)
+                )
                 posterior_strength = prior_strength + count
                 posterior_mean = (
                     prior_strength * prior_mean + count * sample_mean
@@ -242,6 +287,11 @@ class BayesianMAHMM:
                     trace[f"mean_{regime.lower()}"] = float(means[state])
                     trace[f"variance_{regime.lower()}"] = float(variances[state])
                     trace[f"p_{regime.lower()}_to_same"] = float(transition[state, state])
+                    trace[f"initial_{regime.lower()}"] = float(initial[state])
+                    for target, target_regime in enumerate(REGIME_NAMES):
+                        trace[
+                            f"p_{regime.lower()}_to_{target_regime.lower()}"
+                        ] = float(transition[state, target])
                 traces.append(trace)
 
         if len(draws) < 2:
@@ -257,10 +307,8 @@ class BayesianMAHMM:
         variances: np.ndarray,
         rng: np.random.Generator,
     ) -> np.ndarray:
-        log_emissions = -0.5 * (
-            np.log(2.0 * np.pi * variances)[None, :]
-            + (y[:, None] - means[None, :]) ** 2 / variances[None, :]
-        )
+        log_emissions = self._emission_log_density(y, means, variances)
+        log_emissions[~np.isfinite(y)] = 0.0
         log_transition = np.log(np.maximum(transition, np.finfo(float).tiny))
         log_alpha = np.empty_like(log_emissions)
         log_alpha[0] = np.log(np.maximum(initial, np.finfo(float).tiny)) + log_emissions[0]
@@ -279,21 +327,47 @@ class BayesianMAHMM:
             states[time] = rng.choice(self.n_states, p=np.exp(conditional))
         return states
 
-    def _filter_future(self, observations: np.ndarray, draw: PosteriorDraw) -> np.ndarray:
+    def _filter_future(
+        self, observations: np.ndarray, draw: PosteriorDraw
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         probabilities = np.empty((len(observations), self.n_states), dtype=float)
+        log_scores = np.full(len(observations), np.nan)
+        predictive_means = np.empty(len(observations), dtype=float)
+        predictive_variances = np.empty(len(observations), dtype=float)
         state_probability = np.zeros(self.n_states, dtype=float)
         state_probability[draw.states[-1]] = 1.0
+        emission_variances = draw.variances
         for index, observation in enumerate(observations):
             prior = state_probability @ draw.transition
-            log_likelihood = -0.5 * (
-                np.log(2.0 * np.pi * draw.variances)
-                + (observation - draw.means) ** 2 / draw.variances
+            predictive_means[index] = float(np.dot(prior, draw.means))
+            predictive_variances[index] = float(
+                np.dot(
+                    prior,
+                    emission_variances + (draw.means - predictive_means[index]) ** 2,
+                )
             )
+            if not np.isfinite(observation):
+                state_probability = prior
+                probabilities[index] = prior
+                continue
+            log_likelihood = self._emission_log_density(
+                np.asarray([observation]), draw.means, draw.variances
+            )[0]
             log_posterior = np.log(np.maximum(prior, np.finfo(float).tiny)) + log_likelihood
+            log_scores[index] = float(_logsumexp(log_posterior))
             log_posterior -= _logsumexp(log_posterior)
             state_probability = np.exp(log_posterior)
             probabilities[index] = state_probability
-        return probabilities
+        return probabilities, log_scores, predictive_means, predictive_variances
+
+    def _emission_log_density(
+        self, observations: np.ndarray, means: np.ndarray, variances: np.ndarray
+    ) -> np.ndarray:
+        residual = observations[:, None] - means[None, :]
+        return -0.5 * (
+            np.log(2.0 * np.pi * variances)[None, :]
+            + residual**2 / variances[None, :]
+        )
 
     def _regime_statistics(
         self,
@@ -306,17 +380,23 @@ class BayesianMAHMM:
         probabilities = np.vstack((train_probabilities, future_probabilities))
         rows: list[dict[str, float | str]] = []
         for state, regime in enumerate(REGIME_NAMES):
-            weights = probabilities[:, state]
+            observed = np.isfinite(observations)
+            weights = probabilities[observed, state]
+            state_observations = observations[observed]
             weight_sum = max(float(weights.sum()), np.finfo(float).tiny)
-            mean = float(np.dot(weights, observations) / weight_sum)
-            variance = float(np.dot(weights, (observations - mean) ** 2) / weight_sum)
+            mean = float(np.dot(weights, state_observations) / weight_sum)
+            variance = float(
+                np.dot(weights, (state_observations - mean) ** 2) / weight_sum
+            )
             rows.append(
                 {
                     "regime": regime,
-                    "posterior_mean_ma_log_return": float(self._state_means[state]),
-                    "posterior_variance_ma_log_return": float(self._state_variances[state]),
-                    "weighted_mean_ma_log_return": mean,
-                    "weighted_variance_ma_log_return": variance,
+                    "posterior_mean_standardized_return": float(self._state_means[state]),
+                    "posterior_variance_standardized_return": float(
+                        self._state_variances[state]
+                    ),
+                    "weighted_mean_standardized_return": mean,
+                    "weighted_variance_standardized_return": variance,
                     "posterior_occupancy": float(weights.mean()),
                     "expected_duration_observations": float(
                         1.0 / max(1.0 - self._transition[state, state], 1e-12)
@@ -330,7 +410,11 @@ class BayesianMAHMM:
         for left in range(self.n_states):
             for right in range(left + 1, self.n_states):
                 pooled_sd = np.sqrt(
-                    (self._state_variances[left] + self._state_variances[right]) / 2.0
+                    (
+                        self._state_variances[left]
+                        + self._state_variances[right]
+                    )
+                    / 2.0
                 )
                 distances.append(
                     abs(self._state_means[left] - self._state_means[right])

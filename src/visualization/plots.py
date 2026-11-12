@@ -16,7 +16,7 @@ _COLORS = {"Bearish": "#c0392b", "Neutral": "#7f8c8d", "Bullish": "#228b22"}
 
 def save_market_plots(daily: pd.DataFrame, output_dir: Path, symbol: str) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
-    valid = daily.loc[daily["ma_log_return"].notna()].reset_index(drop=True)
+    valid = daily.loc[daily["inference_phase"].notna()].reset_index(drop=True)
     x = np.arange(len(valid))
 
     figure, axis = plt.subplots(figsize=(13, 6))

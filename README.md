@@ -1,24 +1,44 @@
-# Bayesian MA-HMM for اهرم
+# GARCH-HMM Regime Engine for اهرم
 
-This project reads daily price history from Neon PostgreSQL, calculates
-log returns and a **trailing** moving average, then fits a three-state Bayesian
-Gaussian HMM with Gibbs sampling. The states are ordered by posterior mean
-moving-average return and labeled Bearish, Neutral, and Bullish.
+The engine uses one selected architecture: a **GARCH(1,1) model with Student-t
+innovations**, followed by a **three-state Bayesian Gaussian HMM** on
+volatility-standardized daily log returns. The latent states are ordered by
+their fitted standardized-return means and labeled Bearish, Neutral, and
+Bullish. This describes the underlying asset's regimes; it does not forecast
+option-contract prices or value options.
 
-The sampler follows the Bayesian hidden-Markov/Gibbs approach in the reference
-implementation, using conjugate Normal-Inverse-Gamma emission priors and
-Dirichlet priors for initial and transition probabilities. Unlike the
-reference data helper's forward-looking moving-average window, this project
-uses only returns available on or before each date.
+## Model and data flow
 
-Reference: [Data Driven Investment Strategies Using Bayesian Inference in
-Regime-Switching Models](https://github.com/elchd/Data_driven_investment_strategies_using_Bayesian_inference_in_regime_switching_models).
+1. Read the selected symbol's daily close prices from Neon PostgreSQL.
+2. Validate and chronologically sort Jalali trading dates; calculate
+   `r[t] = ln(close[t] / close[t-1])`. No moving-average feature is used.
+3. Split returns chronologically into training and out-of-sample periods.
+4. Fit GARCH(1,1)-t parameters using **training returns only**. Conditional
+   variances use the training-fitted parameters; future variance recursion
+   advances one observation at a time.
+5. Standardize returns using the corresponding conditional volatility and fit a
+   three-state Gaussian HMM to training standardized returns using Gibbs
+   sampling with forward-filter backward-sampling state updates.
+6. For each future date, produce the one-step predictive density and regime
+   filter before the observed return is used to update GARCH volatility and HMM
+   state probabilities.
 
-## Neon PostgreSQL
+Zero returns are retained as observed market data. Missing returns are kept as
+missing HMM emissions without deleting their time steps; the GARCH variance
+recursion propagates through missing observations using the conditional
+variance expectation. Non-finite or non-positive fitted variances are explicit
+errors.
 
-The engine reads from `market.daily_prices` in Neon PostgreSQL using
-`psycopg` 3 and required SSL (`sslmode=require`). Configure these environment
-variables before running:
+Training probabilities use the complete training sequence and are retrospective
+reconstructions. A forward-filtered probability on date `t` incorporates the
+return ending on `t`; align it to a decision made before that return by lagging
+it one trading observation.
+
+## Neon PostgreSQL configuration
+
+The loader reads `market.daily_prices` over TLS. Copy `.env.example` only as a
+local template and set these variables in the process environment; `.env` is
+not loaded automatically and must never be committed.
 
 | Variable | Required | Default |
 |---|---:|---|
@@ -29,58 +49,66 @@ variables before running:
 | `NEON_PORT` | No | `5432` |
 | `NEON_SSLMODE` | No | `require` |
 
-Use `.env.example` as a template for your local environment; the program reads
-variables from the process environment and does not load `.env` automatically.
-Do not commit `.env` or paste database credentials into source code. The loader selects the
-requested symbol and maps `trade_date_jalali` to `date`, `pc` to `close`,
-`pcc`, `pcp`, `pl` to `last_price`, `pmin` to `low`, `pmax` to `high`,
-`py` to `yesterday`, `tvol` to `volume`, `tval` to `value`, and `tno` to
-`trade_count`. This preserves the DataFrame column names expected by the
-existing preprocessing and engine. Dates are read in ascending order; Jalali
-date values are kept as strings and not converted to another calendar.
+The loader parameterizes the requested symbol and selects the matching
+`trade_date_jalali` and `pc` fields as date and close. Credentials must only be
+provided through environment variables or an approved secret manager.
 
-## Run
+## Installation and execution
 
-Install dependencies and run from the project root:
+Python 3.11 or newer is recommended.
 
 ```powershell
 python -m pip install -r requirements.txt
-python main.py --window 5 --train-fraction 0.8 --iterations 500 --burn-in 200 --chains 4
+$env:NEON_HOST = "your-neon-host"
+$env:NEON_USER = "your-database-user"
+$env:NEON_PASSWORD = "your-database-password"
+python main.py --symbol اهرم --train-fraction 0.8 --iterations 500 --burn-in 200 --chains 4 --thin 1 --seed 2026
 ```
 
-On PowerShell, environment variables can be set for the current process with
-`$env:NEON_HOST = "..."`, `$env:NEON_USER = "..."`, and
-`$env:NEON_PASSWORD = "..."`. Never put actual credentials in the example
-file or commit them.
+`--help` lists the available model, split, and output-directory options. The
+seed and MCMC configuration are recorded with every run. Neon credentials are
+not needed for the unit tests:
 
-Use `python main.py --help` to see all supported parameters. The daily Jalali
-date value is preserved as-is and sorted chronologically as an ISO-like
-`YYYY-MM-DD` string; no calendar conversion is performed.
+```powershell
+python -m pytest -q
+```
 
 ## Outputs
 
-- `outputs/results/daily_regimes.csv`: daily prices, log returns, trailing MA,
-  regime labels, and posterior probabilities.
-- `outputs/results/transition_matrix.csv`: posterior mean transition matrix.
-- `outputs/results/regime_statistics.csv`: posterior MA-return and
-  probability-weighted raw-return means/variances, occupancy, and expected
-  state duration.
-- `outputs/diagnostics/mcmc_diagnostics.csv`: per-parameter split-chain
-  R-hat, effective sample size, and convergence flag.
-- `outputs/diagnostics/mcmc_traces.csv` and `model_report.json`.
+- `outputs/results/daily_regimes.csv`: daily returns, GARCH-standardized
+  returns, conditional volatility, regime labels/probabilities, and
+  out-of-sample one-step forecast density, mean, and variance.
+- `outputs/results/transition_matrix.csv`: posterior mean state-transition
+  probabilities.
+- `outputs/results/regime_statistics.csv`: standardized-emission statistics,
+  probability-weighted raw-return statistics, occupancy, and expected
+  durations.
+- `outputs/diagnostics/model_report.json`: GARCH optimizer and residual
+  diagnostics, out-of-sample log predictive density/RMSE/MAE, standardized
+  innovation ARCH test, HMM convergence outcome, and transition matrix.
+- `outputs/diagnostics/mcmc_diagnostics.csv` and `mcmc_traces.csv`: per-
+  parameter rank-normalized R-hat, Bulk ESS, Tail ESS, and sampled traces.
 - `outputs/figures/price_regimes.png`, `regime_probabilities.png`, and
   `mcmc_traces.png`.
 
-The chronological training period is reported as `historical_reconstruction`:
-its posterior state probabilities condition on the complete training sample
-and are for retrospective analysis. Subsequent observations are labeled
-`forward_filter` and filtered sequentially from the training endpoint using
-only observations up to and including the current date. These filtered
-probabilities—not retrospective training labels—are the appropriate series
-for avoiding look-ahead when evaluating a strategy. The model describes the
-underlying asset's regime, not option-contract prices or valuation.
+HMM convergence is reported only when **every** sampled parameter has
+rank-normalized R-hat ≤ 1.01, Bulk ESS ≥ 100, and Tail ESS ≥ 100. GARCH
+convergence requires a zero optimizer convergence flag and a successful
+optimizer result. Failed GARCH convergence stops the run; failed HMM
+convergence is reported as false and must not be interpreted as a reliable
+posterior fit.
 
-The report includes the mean pairwise standardized distance between emission
-means (SDS), transition-based expected regime duration, chain traces, split
-R-hat, and effective sample size. Convergence is flagged when all reported
-parameters have R-hat at most 1.1 and effective sample size at least 100.
+## Development notes
+
+- The HMM's three ordered state means are estimated on standardized returns,
+  not raw returns. The GARCH conditional mean and scale map forecasts back to
+  raw-return units.
+- The raw-return predictive log density includes the change-of-variable
+  Jacobian from standardization.
+- The configured train fraction is chronological; no future observations are
+  used to estimate GARCH or HMM parameters.
+- GARCH standardized residuals are checked for normality, serial correlation,
+  and remaining ARCH effects. Out-of-sample standardized forecast errors also
+  receive an ARCH-LM diagnostic when enough observations are available.
+- The local archived SQL snapshot is not the live Neon database and is not used
+  by the default execution path.
