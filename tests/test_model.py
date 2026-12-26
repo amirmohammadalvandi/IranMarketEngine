@@ -16,7 +16,7 @@ from src.data.neon_postgres import (
     load_symbol_history,
 )
 from src.evaluation.diagnostics import convergence_diagnostics
-from src.inference.gaussian_hmm import BayesianGaussianHMM
+from src.inference.gaussian_hmm import BayesianGaussianHMM, PosteriorDraw
 from src.inference.garch_hmm import GARCHGaussianHMM
 from src.preprocessing.market_quality import apply_verified_interruptions
 from src.preprocessing.returns import prepare_returns
@@ -255,8 +255,72 @@ def test_gibbs_hmm_probabilities_and_transitions_are_normalized():
     assert np.all(np.diff(model._state_means) >= 0)
     assert np.allclose(result.train_probabilities.sum(axis=1), 1.0)
     assert np.allclose(result.future_probabilities.sum(axis=1), 1.0)
+    assert np.allclose(result.train_filtered_probabilities.sum(axis=1), 1.0)
+    assert np.allclose(result.future_filtered_probabilities.sum(axis=1), 1.0)
+    assert np.allclose(result.train_next_day_probabilities.sum(axis=1), 1.0)
+    assert np.allclose(result.future_next_day_probabilities.sum(axis=1), 1.0)
+    assert np.all((result.train_regime_persistence_probability >= 0.0))
+    assert np.all((result.train_regime_persistence_probability <= 1.0))
+    assert np.all((result.future_regime_persistence_probability >= 0.0))
+    assert np.all((result.future_regime_persistence_probability <= 1.0))
+    expected_train_filtered = []
+    expected_train_next = []
+    expected_train_persistence = []
+    expected_future_next = []
+    expected_future_persistence = []
+    for draw in result.draws:
+        filtered, next_day, persistence, *_ = model._filter_sequence(
+            observations, draw, draw.initial
+        )
+        expected_train_filtered.append(filtered)
+        expected_train_next.append(next_day)
+        expected_train_persistence.append(persistence)
+        _, future_next, future_persistence, *_ = model._filter_future(
+            np.array([0.0, 0.015]), draw, next_day[-1]
+        )
+        expected_future_next.append(future_next)
+        expected_future_persistence.append(future_persistence)
+    assert np.allclose(
+        result.train_filtered_probabilities, np.mean(expected_train_filtered, axis=0)
+    )
+    assert np.allclose(
+        result.train_next_day_probabilities, np.mean(expected_train_next, axis=0)
+    )
+    assert np.allclose(
+        result.train_regime_persistence_probability,
+        np.mean(expected_train_persistence, axis=0),
+    )
+    assert np.allclose(
+        result.future_next_day_probabilities, np.mean(expected_future_next, axis=0)
+    )
+    assert np.allclose(
+        result.future_regime_persistence_probability,
+        np.mean(expected_future_persistence, axis=0),
+    )
     assert np.allclose(
         result.future_probabilities, extended_result.future_probabilities[:2]
+    )
+    assert np.allclose(
+        result.train_next_day_probabilities[-1],
+        extended_result.train_next_day_probabilities[-1],
+    )
+    changed_later_observation = model.predict(
+        observations, np.array([0.0, 10.0])
+    )
+    assert np.allclose(
+        result.future_next_day_probabilities[0],
+        changed_later_observation.future_next_day_probabilities[0],
+    )
+    changed_first_observation = model.predict(
+        observations, np.array([10.0, 0.015])
+    )
+    assert np.allclose(
+        result.train_next_day_probabilities[-1],
+        changed_first_observation.train_next_day_probabilities[-1],
+    )
+    assert not np.allclose(
+        result.future_probabilities[0],
+        changed_first_observation.future_probabilities[0],
     )
     assert np.allclose(result.transition_matrix.sum(axis=1), 1.0)
     assert list(result.regime_statistics["regime"]) == [
@@ -264,6 +328,40 @@ def test_gibbs_hmm_probabilities_and_transitions_are_normalized():
         "Neutral",
         "Bullish",
     ]
+
+
+def test_filter_forecast_and_persistence_use_filtered_state_and_draw_transition():
+    model = BayesianGaussianHMM(iterations=10, burn_in=2, chains=2)
+    transition = np.array(
+        [[0.8, 0.15, 0.05], [0.2, 0.7, 0.1], [0.1, 0.2, 0.7]]
+    )
+    draw = PosteriorDraw(
+        means=np.array([-1.0, 0.0, 1.0]),
+        variances=np.array([0.5, 0.5, 0.5]),
+        transition=transition,
+        initial=np.array([0.2, 0.3, 0.5]),
+        states=np.array([1]),
+    )
+    initial_probability = np.array([0.2, 0.3, 0.5])
+    filtered, next_day, persistence, *_ = model._filter_future(
+        np.array([0.8, np.nan]), draw, initial_probability
+    )
+    likelihood = np.exp(
+        model._emission_log_density(
+            np.array([0.8]), draw.means, draw.variances
+        )[0]
+    )
+    expected_filtered = initial_probability * likelihood
+    expected_filtered /= expected_filtered.sum()
+
+    assert np.allclose(filtered[0], expected_filtered)
+    assert np.allclose(next_day[0], expected_filtered @ transition)
+    assert persistence[0] == pytest.approx(
+        np.dot(expected_filtered, np.diag(transition))
+    )
+    assert np.allclose(filtered[1], next_day[0])
+    assert np.allclose(next_day.sum(axis=1), 1.0)
+    assert np.all((persistence >= 0.0) & (persistence <= 1.0))
 
 
 def test_ffbs_state_marginals_match_exact_enumeration():
@@ -462,4 +560,26 @@ def test_main_runs_selected_model_and_writes_out_of_sample_report(
         "garch_conditional_volatility",
         "prob_bearish",
         "one_step_log_predictive_density",
+        "filtered_prob_bearish",
+        "filtered_prob_neutral",
+        "filtered_prob_bullish",
+        "next_day_prob_bearish",
+        "next_day_prob_neutral",
+        "next_day_prob_bullish",
+        "next_day_predicted_regime",
+        "regime_persistence_probability",
     } <= set(daily.columns)
+    next_day_columns = [
+        "next_day_prob_bearish",
+        "next_day_prob_neutral",
+        "next_day_prob_bullish",
+    ]
+    assert np.allclose(daily[next_day_columns].dropna().sum(axis=1), 1.0)
+    assert daily["regime_persistence_probability"].dropna().between(0.0, 1.0).all()
+    forecast_rows = daily.loc[daily[next_day_columns].notna().all(axis=1)]
+    expected_regimes = np.asarray(["Bearish", "Neutral", "Bullish"])[
+        forecast_rows[next_day_columns].to_numpy().argmax(axis=1)
+    ]
+    assert np.array_equal(
+        forecast_rows["next_day_predicted_regime"].to_numpy(), expected_regimes
+    )

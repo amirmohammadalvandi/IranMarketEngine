@@ -73,6 +73,24 @@ def main() -> None:
     probabilities = np.vstack(
         (result.train_probabilities, result.future_probabilities)
     )
+    filtered_probabilities = np.vstack(
+        (
+            result.train_filtered_probabilities,
+            result.future_filtered_probabilities,
+        )
+    )
+    next_day_probabilities = np.vstack(
+        (
+            result.train_next_day_probabilities,
+            result.future_next_day_probabilities,
+        )
+    )
+    persistence_probability = np.concatenate(
+        (
+            result.train_regime_persistence_probability,
+            result.future_regime_persistence_probability,
+        )
+    )
     valid["inference_phase"] = np.where(
         np.arange(len(valid)) < train_size,
         "historical_reconstruction",
@@ -81,6 +99,12 @@ def main() -> None:
     valid["regime"] = np.asarray(_REGIMES)[probabilities.argmax(axis=1)]
     for state, regime in enumerate(_REGIMES):
         valid[f"prob_{regime.lower()}"] = probabilities[:, state]
+        valid[f"filtered_prob_{regime.lower()}"] = filtered_probabilities[:, state]
+        valid[f"next_day_prob_{regime.lower()}"] = next_day_probabilities[:, state]
+    valid["next_day_predicted_regime"] = np.asarray(_REGIMES)[
+        next_day_probabilities.argmax(axis=1)
+    ]
+    valid["regime_persistence_probability"] = persistence_probability
     valid["garch_standardized_return"] = np.concatenate(
         (
             fitted.training_standardized_returns,
@@ -133,6 +157,14 @@ def main() -> None:
                 "prob_bearish",
                 "prob_neutral",
                 "prob_bullish",
+                "filtered_prob_bearish",
+                "filtered_prob_neutral",
+                "filtered_prob_bullish",
+                "next_day_prob_bearish",
+                "next_day_prob_neutral",
+                "next_day_prob_bullish",
+                "next_day_predicted_regime",
+                "regime_persistence_probability",
                 "garch_standardized_return",
                 "garch_conditional_volatility",
                 "one_step_predictive_mean",

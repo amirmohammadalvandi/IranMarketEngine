@@ -29,10 +29,30 @@ recursion propagates through missing observations using the conditional
 variance expectation. Non-finite or non-positive fitted variances are explicit
 errors.
 
-Training probabilities use the complete training sequence and are retrospective
-reconstructions. A forward-filtered probability on date `t` incorporates the
-return ending on `t`; align it to a decision made before that return by lagging
-it one trading observation.
+The legacy `prob_bearish`, `prob_neutral`, and `prob_bullish` columns are
+retrospective state summaries during training and forward-filtered probabilities
+in the test period. For an unambiguous end-of-day interpretation,
+`filtered_prob_*` gives the filtered probability of each regime after observing
+the current day's return. The HMM filtering distribution is advanced
+sequentially; a missing return contributes no emission update. Training rows
+are historical reconstructions using posterior parameters fit on the complete
+training period, so only the test-period outputs represent forecasts made with
+parameters estimated strictly before each reported date.
+
+The `next_day_prob_*` columns are forecasts for the **next trading day**, made
+using only information available at the end of the current day and before the
+next day's return is observed. For each posterior draw, the forecast is the
+current filtered probability vector multiplied by that draw's transition
+matrix, `pi[t|t] @ A`; the output is averaged across posterior draws. Thus the
+first test-period forecast starts with the final filtered training state and
+the posterior transition matrix, draw by draw. For test-period dates, neither
+this forecast nor its persistence probability uses the next day's observed
+return. `next_day_predicted_regime` is
+the regime with the largest aggregated next-day probability, in Bearish,
+Neutral, Bullish state order. `regime_persistence_probability` is the
+draw-averaged probability that today's regime remains unchanged tomorrow:
+`sum_i pi[t|t, i] * A[i, i]`. This weights every regime by its filtered
+probability rather than selecting only the most likely current regime.
 
 ## Neon PostgreSQL configuration
 
@@ -76,8 +96,15 @@ python -m pytest -q
 ## Outputs
 
 - `outputs/results/daily_regimes.csv`: daily returns, GARCH-standardized
-  returns, conditional volatility, regime labels/probabilities, and
-  out-of-sample one-step forecast density, mean, and variance.
+  returns, conditional volatility, regime labels/probabilities, next-trading-
+  day regime forecasts and persistence, and out-of-sample one-step forecast
+  density, mean, and variance. `filtered_prob_bearish`,
+  `filtered_prob_neutral`, and `filtered_prob_bullish` describe today's state
+  after today's return; `next_day_prob_bearish`, `next_day_prob_neutral`, and
+  `next_day_prob_bullish` forecast tomorrow before its return is observed.
+  `next_day_predicted_regime` is their maximum-probability class, and
+  `regime_persistence_probability` is the uncertainty-weighted probability of
+  staying in today's regime.
 - `outputs/results/transition_matrix.csv`: posterior mean state-transition
   probabilities.
 - `outputs/results/regime_statistics.csv`: standardized-emission statistics,

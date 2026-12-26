@@ -39,6 +39,12 @@ class GaussianHMMResult:
     separation_sds: float
     train_probabilities: np.ndarray
     future_probabilities: np.ndarray
+    train_filtered_probabilities: np.ndarray
+    future_filtered_probabilities: np.ndarray
+    train_next_day_probabilities: np.ndarray
+    future_next_day_probabilities: np.ndarray
+    train_regime_persistence_probability: np.ndarray
+    future_regime_persistence_probability: np.ndarray
     future_log_predictive_density: np.ndarray
     future_predictive_mean: np.ndarray
     future_predictive_variance: np.ndarray
@@ -133,22 +139,52 @@ class BayesianGaussianHMM:
 
         train_probabilities = np.zeros((len(train), self.n_states), dtype=float)
         future_probabilities = np.zeros((len(future), self.n_states), dtype=float)
+        train_filtered_probabilities = np.zeros_like(train_probabilities)
+        future_filtered_probabilities = np.zeros_like(future_probabilities)
+        train_next_day_probabilities = np.zeros_like(train_probabilities)
+        future_next_day_probabilities = np.zeros_like(future_probabilities)
+        train_persistence = np.zeros(len(train), dtype=float)
+        future_persistence = np.zeros(len(future), dtype=float)
         future_scores = np.full((len(self._pooled_draws), len(future)), np.nan)
         future_means = np.zeros_like(future_scores)
         future_variances = np.zeros_like(future_scores)
         for draw_index, draw in enumerate(self._pooled_draws):
             train_probabilities[np.arange(len(train)), draw.states] += 1.0
+            (
+                draw_train_filtered,
+                draw_train_next_day,
+                draw_train_persistence,
+                _,
+                _,
+                _,
+            ) = self._filter_sequence(train, draw, draw.initial)
+            train_filtered_probabilities += draw_train_filtered
+            train_next_day_probabilities += draw_train_next_day
+            train_persistence += draw_train_persistence
             if len(future):
                 (
                     draw_probabilities,
+                    draw_next_day_probabilities,
+                    draw_persistence,
                     future_scores[draw_index],
                     future_means[draw_index],
                     future_variances[draw_index],
-                ) = self._filter_future(future, draw)
+                ) = self._filter_future(
+                    future, draw, draw_train_next_day[-1]
+                )
                 future_probabilities += draw_probabilities
+                future_filtered_probabilities += draw_probabilities
+                future_next_day_probabilities += draw_next_day_probabilities
+                future_persistence += draw_persistence
         train_probabilities /= len(self._pooled_draws)
+        train_filtered_probabilities /= len(self._pooled_draws)
+        train_next_day_probabilities /= len(self._pooled_draws)
+        train_persistence /= len(self._pooled_draws)
         if len(future):
             future_probabilities /= len(self._pooled_draws)
+            future_filtered_probabilities /= len(self._pooled_draws)
+            future_next_day_probabilities /= len(self._pooled_draws)
+            future_persistence /= len(self._pooled_draws)
 
         transition = pd.DataFrame(
             self._transition, index=REGIME_NAMES, columns=REGIME_NAMES
@@ -162,6 +198,12 @@ class BayesianGaussianHMM:
             separation_sds=self._separation_sds(),
             train_probabilities=train_probabilities,
             future_probabilities=future_probabilities,
+            train_filtered_probabilities=train_filtered_probabilities,
+            future_filtered_probabilities=future_filtered_probabilities,
+            train_next_day_probabilities=train_next_day_probabilities,
+            future_next_day_probabilities=future_next_day_probabilities,
+            train_regime_persistence_probability=train_persistence,
+            future_regime_persistence_probability=future_persistence,
             future_log_predictive_density=_logmeanexp(future_scores, axis=0),
             future_predictive_mean=future_means.mean(axis=0),
             future_predictive_variance=(
@@ -328,17 +370,29 @@ class BayesianGaussianHMM:
         return states
 
     def _filter_future(
-        self, observations: np.ndarray, draw: PosteriorDraw
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self,
+        observations: np.ndarray,
+        draw: PosteriorDraw,
+        initial_probability: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return self._filter_sequence(observations, draw, initial_probability)
+
+    def _filter_sequence(
+        self,
+        observations: np.ndarray,
+        draw: PosteriorDraw,
+        initial_probability: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         probabilities = np.empty((len(observations), self.n_states), dtype=float)
+        next_day_probabilities = np.empty_like(probabilities)
+        persistence = np.empty(len(observations), dtype=float)
         log_scores = np.full(len(observations), np.nan)
         predictive_means = np.empty(len(observations), dtype=float)
         predictive_variances = np.empty(len(observations), dtype=float)
-        state_probability = np.zeros(self.n_states, dtype=float)
-        state_probability[draw.states[-1]] = 1.0
+        state_probability = np.asarray(initial_probability, dtype=float).copy()
         emission_variances = draw.variances
         for index, observation in enumerate(observations):
-            prior = state_probability @ draw.transition
+            prior = state_probability
             predictive_means[index] = float(np.dot(prior, draw.means))
             predictive_variances[index] = float(
                 np.dot(
@@ -348,17 +402,31 @@ class BayesianGaussianHMM:
             )
             if not np.isfinite(observation):
                 state_probability = prior
-                probabilities[index] = prior
-                continue
-            log_likelihood = self._emission_log_density(
-                np.asarray([observation]), draw.means, draw.variances
-            )[0]
-            log_posterior = np.log(np.maximum(prior, np.finfo(float).tiny)) + log_likelihood
-            log_scores[index] = float(_logsumexp(log_posterior))
-            log_posterior -= _logsumexp(log_posterior)
-            state_probability = np.exp(log_posterior)
+            else:
+                log_likelihood = self._emission_log_density(
+                    np.asarray([observation]), draw.means, draw.variances
+                )[0]
+                log_posterior = (
+                    np.log(np.maximum(prior, np.finfo(float).tiny))
+                    + log_likelihood
+                )
+                log_scores[index] = float(_logsumexp(log_posterior))
+                log_posterior -= _logsumexp(log_posterior)
+                state_probability = np.exp(log_posterior)
             probabilities[index] = state_probability
-        return probabilities, log_scores, predictive_means, predictive_variances
+            next_day_probabilities[index] = state_probability @ draw.transition
+            persistence[index] = float(
+                np.dot(state_probability, np.diag(draw.transition))
+            )
+            state_probability = next_day_probabilities[index]
+        return (
+            probabilities,
+            next_day_probabilities,
+            persistence,
+            log_scores,
+            predictive_means,
+            predictive_variances,
+        )
 
     def _emission_log_density(
         self, observations: np.ndarray, means: np.ndarray, variances: np.ndarray
