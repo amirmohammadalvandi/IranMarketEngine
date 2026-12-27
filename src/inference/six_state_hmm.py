@@ -96,7 +96,9 @@ class BayesianSixStateGaussianHMM:
         if np.ptp(x[finite], axis=0).min() <= np.finfo(float).eps:
             raise ValueError("Both observation dimensions must vary.")
 
-        chain_draws: list[list[SixStatePosteriorDraw]] = []
+        # Retain completed chains directly instead of keeping a second
+        # nested list of chain outputs alive until all chains finish.
+        self._posterior_draws = []
         trace_rows: list[dict[str, float | int]] = []
         for chain_index in range(self.chains):
             LOGGER.info(
@@ -106,12 +108,10 @@ class BayesianSixStateGaussianHMM:
                 self.iterations,
             )
             draws, rows = self._run_chain(x, chain_index)
-            chain_draws.append(draws)
+            self._posterior_draws.extend(draws)
             trace_rows.extend(rows)
+            del draws, rows
 
-        self._posterior_draws = [
-            draw for draws in chain_draws for draw in draws
-        ]
         self.traces = pd.DataFrame(trace_rows)
         self._state_means = np.mean(
             [draw.means for draw in self._posterior_draws], axis=0
@@ -312,7 +312,9 @@ class BayesianSixStateGaussianHMM:
                     covariances=covariances.copy(),
                     transition=transition.copy(),
                     initial=initial.copy(),
-                    states=states.copy(),
+                    # Six labels fit in uint8; storing every sampled
+                    # path this way substantially reduces posterior memory.
+                    states=states.astype(np.uint8, copy=True),
                 )
                 draws.append(draw)
                 trace: dict[str, float | int] = {
