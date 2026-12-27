@@ -1,5 +1,12 @@
 # GARCH-HMM Regime Engine for اهرم
 
+The repository also contains an independent experimental six-state
+return/realized-volatility HMM at
+`src/inference/six_state_hmm.py`.  It does not replace the established
+three-state GARCH-t-HMM workflow.  Its observation, prior, FFBS, relabeling,
+diagnostic, and Colab usage are documented in
+[`docs/six_state_hmm.md`](docs/six_state_hmm.md).
+
 The engine uses one selected architecture: a **GARCH(1,1) model with Student-t
 innovations**, followed by a **three-state Bayesian Gaussian HMM** on
 volatility-standardized daily log returns. The latent states are ordered by
